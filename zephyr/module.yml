@@ -1,0 +1,4 @@
+name: vittil
+build:
+  cmake: .
+  kconfig: Kconfig

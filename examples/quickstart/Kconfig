@@ -1,0 +1,10 @@
+# The example's own settings: the Wi-Fi network the board joins (src/wifi.c).
+config EXAMPLE_WIFI_SSID
+	string "Wi-Fi network name"
+	default ""
+
+config EXAMPLE_WIFI_PASSWORD
+	string "Wi-Fi password (WPA2)"
+	default ""
+
+source "Kconfig.zephyr"

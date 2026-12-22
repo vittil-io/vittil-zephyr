@@ -1,0 +1,444 @@
+# Vittil for Zephyr: crash reports from devices in the field.
+
+menuconfig VITTIL
+	bool "Vittil crash reporter"
+	select EXTRA_EXCEPTION_INFO if ARCH_HAS_EXTRA_EXCEPTION_INFO
+	select BASE64
+	select CRC
+	imply HWINFO
+	# the core dump is kept in flash. Asked here, not by the report's choice:
+	# Zephyr's own backends depend on the flash driver, and a choice that
+	# turned it on would depend on itself.
+	imply FLASH if DEBUG_COREDUMP
+	help
+	  Reports a device's crashes to a Vittil server after the next boot,
+	  and pings the server on an interval (CONFIG_VITTIL_PING).
+
+if VITTIL
+
+choice VITTIL_REPORT
+	prompt "What a crash is reported with"
+	help
+	  The first the build can give: a core dump when the application
+	  keeps one for the next boot, else a crash summary. With neither
+	  (no core dump kept, and the application's own fatal error handler)
+	  a crash is reported by the boot's reset reason alone.
+
+config VITTIL_REPORT_DUMP
+	bool "A core dump"
+	depends on DEBUG_COREDUMP_BACKEND_OTHER && DEBUG_COREDUMP_MEMORY_DUMP_MIN && FLASH
+	select FLASH_MAP
+	select THREAD_MONITOR
+	select DEBUG_COREDUMP_THREADS_METADATA if ARCH_SUPPORTS_COREDUMP_THREADS
+	select VITTIL_RECORD
+	help
+	  The module is Zephyr's core dump backend
+	  (CONFIG_DEBUG_COREDUMP_BACKEND_OTHER) and its store is the flash
+	  partition labelled coredump_partition. Zephyr writes the dump's
+	  floor first, in its minimal mode
+	  (CONFIG_DEBUG_COREDUMP_MEMORY_DUMP_MIN): the registers, the
+	  crashed thread's struct and stack, then the module's record with
+	  the last log lines and the fault's own printed lines. The module
+	  then adds the interrupt stack, every other thread's struct and
+	  stack, and the variables, as far as the partition has room: the
+	  variables are left out first, then the other threads' stacks, then
+	  their structs. Both options are the defaults with the
+	  module in the build. Where Zephyr has it (4.0 on), the dump also
+	  carries the kernel's thread layout
+	  (CONFIG_DEBUG_COREDUMP_THREADS_METADATA). The first crash is kept until it is sent: a
+	  later crash writes no dump over it. A crash whose floor is larger
+	  than the partition stores no dump either. Both are reported with
+	  a crash summary (CONFIG_VITTIL_SUMMARY), else by their reset
+	  reason, either one saying why there is no dump. The application turns the
+	  core dump on (CONFIG_DEBUG_COREDUMP) and has the partition in its
+	  devicetree (under nRF Connect SDK's Partition Manager the module
+	  adds it there, see CONFIG_VITTIL_PM_PARTITION_SIZE). The module
+	  turns the flash driver on (CONFIG_FLASH).
+
+config VITTIL_PM_PARTITION_SIZE
+	hex "Size of the core dump partition under Partition Manager"
+	depends on VITTIL_REPORT_DUMP && PARTITION_MANAGER_ENABLED
+	default 0x10000
+	help
+	  nRF Connect SDK only. With Partition Manager on (its default up to
+	  NCS 3.3 on the nRF52, nRF53, nRF91 and nRF54L) the devicetree's
+	  partitions are not used: the module adds the partition
+	  coredump_partition to Partition Manager itself, of this size, a
+	  multiple of the flash's page. An application with a static layout
+	  names coredump_partition in its pm_static.yml.
+
+config VITTIL_REPORT_SUMMARY
+	bool "A crash summary"
+	depends on VITTIL_REBOOT_ON_FATAL
+	# the registers the summary holds: CONFIG_EXTRA_EXCEPTION_INFO, which the
+	# module turns on wherever the architecture has it
+	depends on CPU_CORTEX_M && ARMV7_M_ARMV8_M_MAINLINE && ARCH_HAS_EXTRA_EXCEPTION_INFO
+	select VITTIL_RECORD
+	select VITTIL_SUMMARY
+	help
+	  For a device with nowhere to keep a core dump: the module's fatal
+	  error handler takes a summary of the crash and keeps it in 1,496
+	  bytes of RAM the boot does not clear (a noinit section), checked
+	  by a CRC-32 at the next boot, which sends it in the dump's place
+	  and clears it. No core dump subsystem is needed in
+	  the build, and nothing in the devicetree. It holds
+	  the fatal error's reason, the registers and fault registers Zephyr
+	  hands the handler, 512 bytes from the top of the crashed stack,
+	  the first 256 bytes the fault printed (a failed assert's line
+	  first) and the newest 512 bytes of the log. Cortex-M3 and later.
+
+endchoice
+
+config VITTIL_SUMMARY
+	bool "A crash summary when the core dump is not stored" if VITTIL_REPORT_DUMP
+	default y if VITTIL_REPORT_DUMP
+	depends on VITTIL_REBOOT_ON_FATAL
+	# the registers the summary holds: CONFIG_EXTRA_EXCEPTION_INFO, which the
+	# module turns on wherever the architecture has it
+	depends on CPU_CORTEX_M && ARMV7_M_ARMV8_M_MAINLINE && ARCH_HAS_EXTRA_EXCEPTION_INFO
+	help
+	  A crash whose core dump is not stored (its floor is larger than
+	  the partition, or the flash failed) is reported with the crash
+	  summary instead: the module's fatal error handler takes it, in
+	  1,496 bytes of RAM the boot does not clear. Its log is the newest
+	  512 bytes and its fault's lines the first 256. Say n to save the
+	  RAM: such a crash is then reported by its reset reason alone.
+
+config VITTIL_DUMP_GLOBALS
+	bool "Global and static variables in the core dump"
+	default y
+	depends on VITTIL_REPORT_DUMP
+	help
+	  The dump also holds the image's .data and .bss, written last, after
+	  the threads, so every global and static variable can be read from a
+	  crash. The heap is in it only where it is a static buffer; noinit
+	  sections are not. They are the first thing left out when the
+	  partition is too small for the whole dump: .bss, then .data. Say n
+	  for the threads alone.
+
+# With the module in the build, a core dump is kept by the module unless the
+# application picks another of Zephyr's backends, and Zephyr then writes the
+# floor alone: the module writes the rest. The default does not ask whether
+# the partition is there: under nRF Connect SDK before 3.0 Partition
+# Manager's switch depends, through mbedTLS and the flash map, on the logging
+# this choice's own backend selects, so a default that read it would depend
+# on itself. The build looks for the partition instead and warns when there
+# is none (CMakeLists.txt): no dump is stored then, and a crash is reported
+# with the summary.
+choice DEBUG_COREDUMP_BACKEND
+	default DEBUG_COREDUMP_BACKEND_OTHER if FLASH
+endchoice
+
+choice DEBUG_COREDUMP_MEMORY_DUMP
+	default DEBUG_COREDUMP_MEMORY_DUMP_MIN if DEBUG_COREDUMP_BACKEND_OTHER
+endchoice
+
+config VITTIL_RECORD
+	bool
+	select EXCEPTION_DUMP_HOOK if EXCEPTION_DUMP
+	help
+	  The log tail and the fault's printed lines, which a dump and a
+	  summary both carry.
+
+config VITTIL_FATAL_FROM_LOG
+	bool
+	default y if VITTIL_RECORD && !EXCEPTION_DUMP_HOOK && LOG && !LOG_MODE_MINIMAL
+	help
+	  Zephyr before 4.5 has no exception dump hook: there the fault
+	  handler's lines are the kernel's own error lines in the log, and
+	  the module's logging backend keeps those as the fault's text.
+
+config VITTIL_PROJECT_KEY
+	string "Project key"
+	default ""
+	help
+	  The project's key from the Vittil dashboard. Sent as the bearer
+	  token on every request. With no key nothing is sent.
+
+config VITTIL_SERVER_URL
+	string "Server URL"
+	default "https://app.vittil.io"
+	help
+	  The scheme, the host and an optional port, with no path:
+	  https://app.vittil.io, or http://192.0.2.10:8080 for a server of
+	  your own on the bench. With Zephyr's HTTP client an https URL
+	  needs CONFIG_VITTIL_TLS; without it the module says so once and
+	  sends nothing.
+
+choice VITTIL_TRANSPORT
+	prompt "Transport"
+	default VITTIL_TRANSPORT_ZEPHYR
+	help
+	  How the module reaches the server. The default sends through
+	  Zephyr's HTTP client over a socket of the module's own; the
+	  application's transport sends through three functions the
+	  application names, and the module links no socket, no HTTP client
+	  and no TLS. For an application that already has an HTTP path of
+	  its own.
+
+config VITTIL_TRANSPORT_ZEPHYR
+	bool "Zephyr's HTTP client"
+	depends on NETWORKING && NET_TCP
+	select NET_SOCKETS
+	select HTTP_CLIENT
+	help
+	  Zephyr's HTTP client (CONFIG_HTTP_CLIENT) over a TCP socket, with
+	  Zephyr's TLS sockets for an https server (CONFIG_VITTIL_TLS). An
+	  application that already uses them shares them with the module.
+	  Needs Zephyr's TCP in the build: without it the application's
+	  transport is the only choice.
+
+config VITTIL_TRANSPORT_APP
+	bool "The application's (VITTIL_TRANSPORT_DEFINE)"
+	help
+	  The application names its begin, write and end (struct
+	  vittil_transport in vittil.h) with one line,
+	  VITTIL_TRANSPORT_DEFINE(begin, write, end), and the module sends
+	  every request through them. The server URL is handed to begin as
+	  it is, and the application verifies the server itself. A build
+	  without the line does not link.
+
+endchoice
+
+config VITTIL_TLS
+	bool "Send over https"
+	default y
+	depends on VITTIL_TRANSPORT_ZEPHYR && NET_NATIVE
+	select NET_SOCKETS_SOCKOPT_TLS
+	select TLS_CREDENTIALS
+	imply MBEDTLS_ENABLE_HEAP
+	imply MBEDTLS_SSL_PROTO_TLS1_2
+	imply MBEDTLS_X509_CRT_PARSE_C
+	imply MBEDTLS_SSL_SERVER_NAME_INDICATION
+	imply MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
+	imply PSA_WANT_ALG_ECDH if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ALG_ECDSA if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ECC_SECP_R1_256 if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ECC_SECP_R1_384 if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ALG_SHA_256 if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ALG_SHA_384 if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ALG_GCM if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_KEY_TYPE_AES if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_GENERATE if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_IMPORT if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_EXPORT if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_ALG_TLS12_PRF if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	# Zephyr before 4.4 names the same pieces of mbedTLS this way
+	imply MBEDTLS_SERVER_NAME_INDICATION
+	imply MBEDTLS_ECP_C
+	imply MBEDTLS_ECDH_C
+	imply MBEDTLS_ECDSA_C
+	imply MBEDTLS_ECP_DP_SECP256R1_ENABLED
+	imply MBEDTLS_ECP_DP_SECP384R1_ENABLED
+	imply MBEDTLS_CIPHER_GCM_ENABLED
+	imply MBEDTLS_SHA384
+	# the same by Zephyr 3.6's names; on by default there, not in nRF Connect SDK 2.7's
+	imply MBEDTLS_HASH_SHA256_ENABLED
+	imply MBEDTLS_HASH_SHA384_ENABLED
+	imply MBEDTLS_MAC_SHA384_ENABLED
+	imply PSA_WANT_ALG_HMAC if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	imply PSA_WANT_KEY_TYPE_HMAC if PSA_CRYPTO || PSA_CRYPTO_CLIENT
+	help
+	  Every request goes through Zephyr's TLS sockets (mbedTLS), and the
+	  server is verified, with its name, against a root certificate. The
+	  module turns on what app.vittil.io's certificates need of mbedTLS
+	  (TLS 1.2, ECDHE with ECDSA on P-256 and P-384, AES-GCM) and gives
+	  mbedTLS its heap and buffers where the application sets none (the
+	  defaults below). Say n for an http server on the bench: no TLS is
+	  linked for the module.
+
+if VITTIL_TLS
+
+# mbedTLS's memory for a session with the server, as defaults: a heap of its
+# own, a whole TLS record in, the module's request out. A value the
+# application sets is kept. Kconfig takes the first default it reads, so
+# these count where the module is read before mbedTLS's own file (a project
+# of the application's west.yml is); the build checks the sizes either way
+# (vittil_http.c). Before Zephyr 4.4 mbedTLS has one size for both buffers,
+# and its heap holds two whole records.
+
+config MBEDTLS_HEAP_SIZE
+	default 56000 if $(KERNELVERSION) < 0x4040000 || MBEDTLS_SSL_OUT_CONTENT_LEN > 2048
+	default 40000
+
+if $(KERNELVERSION) < 0x4040000
+
+config MBEDTLS_SSL_MAX_CONTENT_LEN
+	default 16384
+
+endif
+
+# The type is given because Zephyr before 4.4 has neither symbol: there the
+# two are named here alone and, inside this if, hold nothing.
+if $(KERNELVERSION) >= 0x4040000
+
+config MBEDTLS_SSL_IN_CONTENT_LEN
+	int
+	default 16384
+
+config MBEDTLS_SSL_OUT_CONTENT_LEN
+	int
+	default 2048
+
+endif
+
+endif # VITTIL_TLS
+
+config VITTIL_TLS_ROOTS
+	bool "The module's root certificates for app.vittil.io"
+	default y
+	depends on VITTIL_TLS
+	help
+	  The module registers the two roots app.vittil.io's certificates
+	  chain to (GTS Root R4 and ISRG Root X2, both ECDSA P-384, 1,068
+	  bytes) under CONFIG_VITTIL_TLS_SEC_TAG and the tag after it. Say n
+	  for a server of your own: the application registers its
+	  certificate under CONFIG_VITTIL_TLS_SEC_TAG before the network is
+	  up.
+
+config VITTIL_TLS_SEC_TAG
+	int "TLS credential tag of the server's root certificate"
+	default 22100
+	depends on VITTIL_TLS
+	help
+	  The tag the server is verified against. With the module's roots it
+	  is the first of two tags the module takes.
+
+config VITTIL_FW_VERSION
+	string "Firmware version"
+	default ""
+	help
+	  At most 47 characters.
+	  The version this firmware reports. Empty: the application's VERSION
+	  file (APP_VERSION_EXTENDED_STRING) when it has one, else 0.0.0.
+
+config VITTIL_PING
+	bool "Ping: the device says who it is on an interval"
+	default y
+	imply SYS_HEAP_RUNTIME_STATS
+	help
+	  On, the device pings the server at boot and every
+	  VITTIL_PING_INTERVAL_S after, and the dashboard shows it Live or
+	  Offline. Each ping carries the kernel's heap as it is then (free,
+	  and least free since boot), when the build has that heap
+	  (CONFIG_HEAP_MEM_POOL_SIZE) and its statistics
+	  (CONFIG_SYS_HEAP_RUNTIME_STATS, which this turns on).
+	  Off, no ping is sent: the module sends the boot's crash report and
+	  nothing else, and a crash's time is the clock as that boot's
+	  report found it.
+
+config VITTIL_PING_INTERVAL_S
+	int "Seconds between pings"
+	depends on VITTIL_PING
+	range 60 86400
+	default 1800
+	help
+	  The device says who it is this often; the dashboard shows it Live,
+	  and Offline after a day of silence. The first ping is at boot.
+
+config VITTIL_RETRY_S
+	int "Seconds before the first retry of a failed send"
+	range 5 3600
+	default 30
+	help
+	  A send the server did not answer (no connection, a timeout, a 5xx)
+	  is retried five times. The wait starts here and doubles each time,
+	  each one drawn between half and full. A dump still not sent after
+	  that is kept and tried again at the next boot.
+
+config VITTIL_LOG_TAIL_BYTES
+	int "Bytes of log kept for a crash" if VITTIL_REPORT_DUMP
+	range 256 16384
+	default 512 if VITTIL_REPORT_SUMMARY
+	default 2048
+	depends on VITTIL_RECORD && LOG && !LOG_MODE_MINIMAL
+	help
+	  The module is a logging backend that keeps the newest log text in a
+	  ring of this size. A core dump carries as much of its end as fits
+	  in the dump's record, which has room for all of it. A summary's ring
+	  is 512 bytes.
+
+config VITTIL_FATAL_TEXT_BYTES
+	int "Bytes of the fault's printed lines kept for a crash" if VITTIL_REPORT_DUMP
+	range 256 4096
+	default 256 if VITTIL_REPORT_SUMMARY
+	default 1536
+	depends on VITTIL_RECORD && (EXCEPTION_DUMP_HOOK || VITTIL_FATAL_FROM_LOG)
+	help
+	  What the fault handler prints (the fault's banner, the address, the
+	  FATAL ERROR line, the thread) is kept through the exception dump
+	  hook, whatever the logging mode. Zephyr 4.5 prints about 1.2 KB for
+	  a fault with its registers and call trace. A summary keeps the
+	  first 256 bytes. One owner: an application that sets its own hook
+	  replaces this one. Zephyr before 4.5 has no such hook: there the
+	  lines are taken from the log (the kernel's error lines), so they
+	  need logging in the build, in a mode other than the minimal one.
+
+config VITTIL_ASSERT_TEXT
+	bool "Keep a failed assert's line for a crash"
+	default y
+	depends on ASSERT && VITTIL_RECORD
+	depends on EXCEPTION_DUMP_HOOK || (VITTIL_FATAL_FROM_LOG && !ASSERT_NO_FILE_INFO)
+	help
+	  A failed __ASSERT prints its condition, file and line, then panics;
+	  the crash says "Kernel panic" only. With this option the module is
+	  the system's zassert_vprint (Zephyr's one place for assert text):
+	  it keeps the text with the fault's lines and prints it as before.
+	  Say n when the application has its own zassert_vprint. Zephyr
+	  before 4.5 has no zassert_vprint: there the module is the system's
+	  assert_post_action, which is handed the file and the line (not the
+	  condition); it keeps them and panics as Zephyr's own does. Say n
+	  when the application has its own assert_post_action.
+
+config VITTIL_REBOOT_ON_FATAL
+	bool "Reboot after a fatal error"
+	default y
+	# nRF Connect SDK's own handler, which also reboots: one of the two
+	depends on !RESET_ON_FATAL_ERROR
+	select REBOOT
+	help
+	  Zephyr's default fatal error handler halts, and a halted device
+	  never sends its report. With this option the module is the system's
+	  k_sys_fatal_error_handler: it takes the crash summary when that is
+	  the report, and reboots. Say n when the application has its own
+	  handler. Under nRF Connect SDK it is off while the SDK's own
+	  handler is on (CONFIG_RESET_ON_FATAL_ERROR, which many of its
+	  samples set): that handler reboots too, a core dump is stored
+	  and sent as before, and no crash summary is taken; say
+	  CONFIG_RESET_ON_FATAL_ERROR=n for the summary.
+
+config VITTIL_ELF_UPLOAD
+	bool "Upload the ELF at build time"
+	default y
+	help
+	  After the link, send zephyr.elf to the server so this build's
+	  crashes are decoded. Never fails the build.
+
+config VITTIL_STACK_SIZE
+	int "The module's thread stack"
+	range 6656 16384 if VITTIL_TLS && NRF_SECURITY
+	range 4608 16384 if VITTIL_TLS
+	range 2560 16384
+	default 8192 if VITTIL_TLS && NRF_SECURITY
+	default 5120 if VITTIL_TLS
+	default 4096
+	help
+	  The thread that sends. The TLS handshake is the deepest it goes,
+	  and how deep is the TLS library's. Measured on the nRF5340 (the
+	  nRF7002 DK): 1,864 bytes sending a dump over http; over https 3,848
+	  with Zephyr's Mbed TLS and 5,864 under the nRF Connect SDK, whose
+	  crypto is nRF Security's. On the emulator (Cortex-M3, Zephyr 3.6 to
+	  4.5): 1,732 and 3,256. Each range starts at least 512 bytes above
+	  its figure. Another TLS library or crypto driver may go deeper:
+	  CONFIG_THREAD_ANALYZER prints what the thread "vittil" used.
+
+config VITTIL_THREAD_PRIORITY
+	int "The module's thread priority"
+	default 10
+
+module = VITTIL
+module-str = vittil
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # VITTIL

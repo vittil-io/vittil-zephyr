@@ -1,0 +1,28 @@
+#if __has_include(<zephyr/autoconf.h>)
+#include <zephyr/autoconf.h>
+#else
+#include <autoconf.h>
+#endif
+
+# Vittil's core dump store under nRF Connect SDK's Partition Manager, which
+# does not read the devicetree's partitions. Placed as Nordic's own storage
+# partitions are (pm.yml.zms): at the end of the internal flash, in the
+# non-secure storage where the build has TF-M.
+#if defined(CONFIG_SOC_NRF54L15_CPUAPP) || defined(CONFIG_SOC_NRF54LM20A_CPUAPP) || \
+    defined(CONFIG_SOC_NRF54LM20B_CPUAPP)
+coredump_partition:
+  placement:
+    after: [app]
+    before: [end]
+  inside: [nonsecure_storage]
+  size: CONFIG_VITTIL_PM_PARTITION_SIZE
+#else
+coredump_partition:
+  placement:
+    before: [tfm_storage, end]
+#ifdef CONFIG_BUILD_WITH_TFM
+    align: {start: CONFIG_NRF_TRUSTZONE_FLASH_REGION_SIZE}
+#endif
+  inside: [nonsecure_storage]
+  size: CONFIG_VITTIL_PM_PARTITION_SIZE
+#endif

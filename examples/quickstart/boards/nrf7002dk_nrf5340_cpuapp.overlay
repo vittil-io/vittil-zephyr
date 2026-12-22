@@ -1,0 +1,9 @@
+&flash0 {
+	partitions {
+		coredump_partition: partition@f0000 {
+			compatible = "zephyr,mapped-partition";
+			label = "coredump-partition";
+			reg = <0x000f0000 0x10000>;
+		};
+	};
+};
